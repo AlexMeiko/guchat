@@ -11,12 +11,19 @@ type UpdateMessageRequest struct {
 	Content string `json:"content" binding:"required"`
 }
 
+type MessageRound struct {
+	Round            int    `json:"round"`
+	Content          string `json:"content,omitempty"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+}
+
 type MessageResponse struct {
 	ID               string          `json:"id"`
 	ConversationID   string          `json:"conversation_id"`
 	Role             string          `json:"role"`
 	Content          string          `json:"content"`
 	ReasoningContent string          `json:"reasoning_content"`
+	Rounds           []MessageRound  `json:"rounds,omitempty"`
 	ToolCalls        []ToolCallEvent `json:"tool_calls,omitempty"`
 	Status           string          `json:"status"`
 	ErrorMessage     string          `json:"error_message"`

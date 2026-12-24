@@ -161,6 +161,7 @@ func main() {
 	toolCallRepo := repository.NewToolCallRepository(mysqlDB)
 	toolCallService := service.NewToolCallService(toolCallRepo)
 	generationRoundRepo := repository.NewGenerationRoundRepository(mysqlDB)
+	generationRoundService := service.NewGenerationRoundService(generationRoundRepo)
 
 	toolProviders := []service.ToolProvider{
 		tool.NewBuiltinProvider(tool.BuiltinProviderConfig{
@@ -191,7 +192,7 @@ func main() {
 
 	toolProviderManager := service.NewToolProviderManager(toolProviders...)
 
-	messageHandler := handler.NewMessageHandler(messageService, toolCallService, runtimeManager)
+	messageHandler := handler.NewMessageHandler(messageService, toolCallService, generationRoundService, runtimeManager)
 
 	modelRepo := repository.NewModelRepository(mysqlDB)
 	modelService := service.NewModelService(modelRepo)

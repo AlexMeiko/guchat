@@ -215,8 +215,8 @@ func (h *GenerationHandler) ConversationEvents(c *gin.Context) {
 	var task *stream.Task
 	var taskTicker *time.Ticker
 	var taskTick <-chan time.Time
-	var sentContentOffset int
-	var sentReasoningOffset int
+	var contentCursor streamCursor
+	var reasoningCursor streamCursor
 	var sentToolCalls map[int64]stream.ToolCallSnapshot
 
 	stopTask := func() {
@@ -236,8 +236,8 @@ func (h *GenerationHandler) ConversationEvents(c *gin.Context) {
 		stopTask()
 		task = next
 		snapshot := task.Snapshot()
-		sentContentOffset = len(snapshot.Content)
-		sentReasoningOffset = len(snapshot.ReasoningContent)
+		contentCursor = cursorAtEnd(snapshot.ContentChunks)
+		reasoningCursor = cursorAtEnd(snapshot.ReasoningChunks)
 		sentToolCalls = indexToolCalls(snapshot.ToolCalls)
 
 		if err := writeSSE(c, generationEventSnapshot, newGenerationSnapshotEvent(
@@ -246,6 +246,7 @@ func (h *GenerationHandler) ConversationEvents(c *gin.Context) {
 			snapshot.Content,
 			snapshot.ReasoningContent,
 			snapshot.ErrorMessage,
+			snapshot.Rounds,
 			snapshot.ToolCalls,
 		)); err != nil {
 			return err
@@ -282,7 +283,7 @@ func (h *GenerationHandler) ConversationEvents(c *gin.Context) {
 			switch event.Type {
 			case stream.EventTypeMessageCreated:
 				if event.Message != nil {
-					if err := writeSSE(c, string(event.Type), newMessageResponse(event.Message, nil)); err != nil {
+					if err := writeSSE(c, string(event.Type), newMessageResponse(event.Message, nil, nil)); err != nil {
 						return
 					}
 				}
@@ -294,7 +295,7 @@ func (h *GenerationHandler) ConversationEvents(c *gin.Context) {
 				if event.Message == nil {
 					continue
 				}
-				if err := writeSSE(c, string(event.Type), newMessageResponse(event.Message, nil)); err != nil {
+				if err := writeSSE(c, string(event.Type), newMessageResponse(event.Message, nil, nil)); err != nil {
 					return
 				}
 
@@ -315,8 +316,8 @@ func (h *GenerationHandler) ConversationEvents(c *gin.Context) {
 				finished, err := writeTaskProgress(
 					c,
 					task,
-					&sentContentOffset,
-					&sentReasoningOffset,
+					&contentCursor,
+					&reasoningCursor,
 					sentToolCalls,
 				)
 				if err != nil {
@@ -335,8 +336,8 @@ func (h *GenerationHandler) ConversationEvents(c *gin.Context) {
 			finished, err := writeTaskProgress(
 				c,
 				task,
-				&sentContentOffset,
-				&sentReasoningOffset,
+				&contentCursor,
+				&reasoningCursor,
 				sentToolCalls,
 			)
 			if err != nil {
@@ -354,32 +355,63 @@ func (h *GenerationHandler) ConversationEvents(c *gin.Context) {
 	}
 }
 
+type streamCursor struct {
+	chunkIdx int
+	offset   int
+}
+
+func cursorAtEnd(chunks []stream.StreamChunk) streamCursor {
+	if len(chunks) == 0 {
+		return streamCursor{}
+	}
+	lastIdx := len(chunks) - 1
+	return streamCursor{
+		chunkIdx: lastIdx,
+		offset:   len(chunks[lastIdx].Data),
+	}
+}
+
+func writeChunkDeltas(
+	c *gin.Context,
+	eventName string,
+	messageID string,
+	chunks []stream.StreamChunk,
+	cursor *streamCursor,
+) error {
+	for i := cursor.chunkIdx; i < len(chunks); i++ {
+		start := 0
+		if i == cursor.chunkIdx {
+			start = cursor.offset
+		}
+		if len(chunks[i].Data) > start {
+			if err := writeSSE(c, eventName, newGenerationDeltaEvent(
+				messageID,
+				chunks[i].Round,
+				chunks[i].Data[start:],
+			)); err != nil {
+				return err
+			}
+		}
+		cursor.chunkIdx = i
+		cursor.offset = len(chunks[i].Data)
+	}
+	return nil
+}
+
 func writeTaskProgress(
 	c *gin.Context,
 	task *stream.Task,
-	sentContentOffset, sentReasoningOffset *int,
+	contentCursor, reasoningCursor *streamCursor,
 	sentToolCalls map[int64]stream.ToolCallSnapshot,
 ) (bool, error) {
 	snapshot := task.Snapshot()
 
-	if len(snapshot.Content) > *sentContentOffset {
-		if err := writeSSE(c, generationEventDelta, newGenerationDeltaEvent(
-			snapshot.MessageID,
-			snapshot.Content[*sentContentOffset:],
-		)); err != nil {
-			return false, err
-		}
-		*sentContentOffset = len(snapshot.Content)
+	if err := writeChunkDeltas(c, generationEventDelta, snapshot.MessageID, snapshot.ContentChunks, contentCursor); err != nil {
+		return false, err
 	}
 
-	if len(snapshot.ReasoningContent) > *sentReasoningOffset {
-		if err := writeSSE(c, generationEventReasoningDelta, newGenerationDeltaEvent(
-			snapshot.MessageID,
-			snapshot.ReasoningContent[*sentReasoningOffset:],
-		)); err != nil {
-			return false, err
-		}
-		*sentReasoningOffset = len(snapshot.ReasoningContent)
+	if err := writeChunkDeltas(c, generationEventReasoningDelta, snapshot.MessageID, snapshot.ReasoningChunks, reasoningCursor); err != nil {
+		return false, err
 	}
 
 	for _, call := range snapshot.ToolCalls {
@@ -423,6 +455,7 @@ func writeTaskProgress(
 
 func newGenerationSnapshotEvent(
 	messageID, status, content, reasoningContent, errMsg string,
+	rounds []stream.RoundSnapshot,
 	toolCalls []stream.ToolCallSnapshot,
 ) model.GenerationEvent {
 	return model.GenerationEvent{
@@ -430,9 +463,25 @@ func newGenerationSnapshotEvent(
 		Status:           status,
 		Content:          content,
 		ReasoningContent: reasoningContent,
+		Rounds:           newMessageRounds(rounds),
 		ToolCalls:        newToolCallEvents(messageID, toolCalls),
 		Error:            errMsg,
 	}
+}
+
+func newMessageRounds(rounds []stream.RoundSnapshot) []model.MessageRound {
+	if len(rounds) == 0 {
+		return nil
+	}
+	result := make([]model.MessageRound, len(rounds))
+	for i, r := range rounds {
+		result[i] = model.MessageRound{
+			Round:            r.Round,
+			Content:          r.Content,
+			ReasoningContent: r.ReasoningContent,
+		}
+	}
+	return result
 }
 
 func newToolCallEvents(messageID string, toolCalls []stream.ToolCallSnapshot) []model.ToolCallEvent {
@@ -448,9 +497,10 @@ func newToolCallEvents(messageID string, toolCalls []stream.ToolCallSnapshot) []
 	return result
 }
 
-func newGenerationDeltaEvent(messageID, delta string) model.GenerationEvent {
+func newGenerationDeltaEvent(messageID string, round int, delta string) model.GenerationEvent {
 	return model.GenerationEvent{
 		MessageID: messageID,
+		Round:     round,
 		Delta:     delta,
 	}
 }

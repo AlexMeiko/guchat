@@ -20,11 +20,30 @@ type ToolCallSnapshot struct {
 	Seq          int
 }
 
+type RoundSnapshot struct {
+	Round            int
+	Content          string
+	ReasoningContent string
+}
+
+type StreamChunk struct {
+	Round int
+	Data  string
+}
+
+type chunkBuilder struct {
+	round int
+	data  strings.Builder
+}
+
 type Snapshot struct {
 	MessageID        string
 	Status           string
 	Content          string
 	ReasoningContent string
+	Rounds           []RoundSnapshot
+	ContentChunks    []StreamChunk
+	ReasoningChunks  []StreamChunk
 	ToolCalls        []ToolCallSnapshot
 	ErrorMessage     string
 }
@@ -33,8 +52,11 @@ type Task struct {
 	mu               sync.RWMutex
 	messageID        string
 	status           string
+	currentRound     int
 	content          strings.Builder
 	reasoningContent strings.Builder
+	contentChunks    []*chunkBuilder
+	reasoningChunks  []*chunkBuilder
 	toolCalls        []ToolCallSnapshot
 	errorMessage     string
 	cancel           context.CancelFunc
@@ -124,6 +146,27 @@ func (t *Task) ConsumeSignal() bool {
 	return true
 }
 
+func appendChunk(chunks *[]*chunkBuilder, round int, delta string) {
+	if len(*chunks) > 0 && (*chunks)[len(*chunks)-1].round == round {
+		(*chunks)[len(*chunks)-1].data.WriteString(delta)
+		return
+	}
+	b := &chunkBuilder{round: round}
+	b.data.WriteString(delta)
+	*chunks = append(*chunks, b)
+}
+
+func (t *Task) BeginRound(round int) {
+	if round <= 0 {
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.currentRound = round
+}
+
 func (t *Task) AppendContent(delta string) {
 	if delta == "" {
 		return
@@ -133,6 +176,21 @@ func (t *Task) AppendContent(delta string) {
 	defer t.mu.Unlock()
 
 	t.content.WriteString(delta)
+	appendChunk(&t.contentChunks, t.currentRound, delta)
+}
+
+// AppendContentMarker 写入仅用于兼容旧前端的标记（例如 <!--tool_call:...-->），
+// 不归属任何具体生成轮次（round=0），避免污染按轮切分的正文。
+func (t *Task) AppendContentMarker(marker string) {
+	if marker == "" {
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.content.WriteString(marker)
+	appendChunk(&t.contentChunks, 0, marker)
 }
 
 func (t *Task) AppendReasoningContent(delta string) {
@@ -144,6 +202,7 @@ func (t *Task) AppendReasoningContent(delta string) {
 	defer t.mu.Unlock()
 
 	t.reasoningContent.WriteString(delta)
+	appendChunk(&t.reasoningChunks, t.currentRound, delta)
 }
 
 func (t *Task) AddToolCall(call ToolCallSnapshot) {
@@ -192,6 +251,72 @@ func (t *Task) UpdateToolCallFailed(id int64, result string, errorMessage string
 	}
 }
 
+func snapshotChunks(builders []*chunkBuilder) []StreamChunk {
+	if len(builders) == 0 {
+		return nil
+	}
+	out := make([]StreamChunk, len(builders))
+	for i, b := range builders {
+		out[i] = StreamChunk{
+			Round: b.round,
+			Data:  b.data.String(),
+		}
+	}
+	return out
+}
+
+func buildRoundSnapshots(contentChunks, reasoningChunks []StreamChunk) []RoundSnapshot {
+	if len(contentChunks) == 0 && len(reasoningChunks) == 0 {
+		return nil
+	}
+
+	byRound := make(map[int]*RoundSnapshot)
+	order := make([]int, 0)
+	ensure := func(round int) *RoundSnapshot {
+		item, exists := byRound[round]
+		if !exists {
+			item = &RoundSnapshot{Round: round}
+			byRound[round] = item
+			order = append(order, round)
+		}
+		return item
+	}
+
+	for _, chunk := range reasoningChunks {
+		if chunk.Round <= 0 || chunk.Data == "" {
+			continue
+		}
+		ensure(chunk.Round).ReasoningContent += chunk.Data
+	}
+	for _, chunk := range contentChunks {
+		if chunk.Round <= 0 || chunk.Data == "" {
+			continue
+		}
+		ensure(chunk.Round).Content += chunk.Data
+	}
+
+	if len(order) == 0 {
+		return nil
+	}
+
+	// 插入排序保证按 Round 升序
+	for i := 1; i < len(order); i++ {
+		key := order[i]
+		j := i - 1
+		for j >= 0 && order[j] > key {
+			order[j+1] = order[j]
+			j--
+		}
+		order[j+1] = key
+	}
+
+	rounds := make([]RoundSnapshot, len(order))
+	for i, round := range order {
+		rounds[i] = *byRound[round]
+	}
+	return rounds
+}
+
 func (t *Task) Snapshot() Snapshot {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -199,11 +324,17 @@ func (t *Task) Snapshot() Snapshot {
 	toolCalls := make([]ToolCallSnapshot, len(t.toolCalls))
 	copy(toolCalls, t.toolCalls)
 
+	contentChunks := snapshotChunks(t.contentChunks)
+	reasoningChunks := snapshotChunks(t.reasoningChunks)
+
 	return Snapshot{
 		MessageID:        t.messageID,
 		Status:           t.status,
 		Content:          t.content.String(),
 		ReasoningContent: t.reasoningContent.String(),
+		Rounds:           buildRoundSnapshots(contentChunks, reasoningChunks),
+		ContentChunks:    contentChunks,
+		ReasoningChunks:  reasoningChunks,
 		ToolCalls:        toolCalls,
 		ErrorMessage:     t.errorMessage,
 	}

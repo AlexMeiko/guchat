@@ -49,6 +49,33 @@ func (r *GenerationRoundRepository) Create(ctx context.Context, round *entity.Ge
 	return err
 }
 
+func (r *GenerationRoundRepository) ListByAssistantMessageID(ctx context.Context, assistantMessageID string) ([]entity.GenerationRound, error) {
+	if assistantMessageID == "" {
+		return nil, nil
+	}
+
+	var rounds []entity.GenerationRound
+	err := r.db.SelectContext(ctx, &rounds, `
+		SELECT *
+		FROM generation_rounds
+		WHERE assistant_message_id = ?
+		ORDER BY round
+	`, assistantMessageID)
+	return rounds, err
+}
+
+func (r *GenerationRoundRepository) DeleteByAssistantMessageID(ctx context.Context, assistantMessageID string) error {
+	if assistantMessageID == "" {
+		return nil
+	}
+
+	_, err := r.db.ExecContext(ctx, `
+		DELETE FROM generation_rounds
+		WHERE assistant_message_id = ?
+	`, assistantMessageID)
+	return err
+}
+
 func (r *GenerationRoundRepository) ListByAssistantMessageIDs(ctx context.Context, assistantMessageIDs []string) ([]entity.GenerationRound, error) {
 	if len(assistantMessageIDs) == 0 {
 		return nil, nil

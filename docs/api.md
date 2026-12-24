@@ -429,8 +429,9 @@ Authorization: Bearer <access_token>
 
 说明：
 
-- 消息响应中的 assistant 消息可能包含 `tool_calls` 字段
+- 消息响应中的 assistant 消息可能包含 `tool_calls` 与 `rounds` 字段
 - `tool_calls` 字段结构同 SSE 中的 `tool_call.created` / `tool_call.updated` 事件数据
+- `rounds` 按轮次升序返回该 assistant 消息每一轮已切分好的 `content` 与 `reasoning_content`（不含工具占位符），便于前端按轮次穿插渲染「思考 → 正文 → 工具调用」
 
 #### `GET /api/conversations/:conversation_id/messages`
 
@@ -1243,6 +1244,13 @@ data: <json>
   "status": "streaming",
   "content": "当前完整内容",
   "reasoning_content": "当前完整推理内容",
+  "rounds": [
+    {
+      "round": 1,
+      "reasoning_content": "第 1 轮推理内容",
+      "content": "第 1 轮正文内容"
+    }
+  ],
   "tool_calls": [
     {
       "id": 1,
@@ -1262,6 +1270,7 @@ data: <json>
 
 - 如果会话连接建立时已有生成任务，会先收到该任务的一条 `message.snapshot`
 - 连接会在当前任务结束后继续保持，用于接收同一会话的后续事件
+- `rounds` 仅在已有按轮次输出时返回，结构与历史消息中的 `rounds` 一致
 - `tool_calls` 仅在该 assistant 消息已有工具调用记录时返回
 
 ### 6.2 `message.delta`
@@ -1271,6 +1280,7 @@ data: <json>
 ```json
 {
   "message_id": "uuid",
+  "round": 1,
   "delta": "新增文本"
 }
 ```
@@ -1278,6 +1288,7 @@ data: <json>
 说明：
 
 - 表示 `content` 的增量
+- `round > 0` 表示该增量属于对应生成轮次的正文；省略（`0`）时为兼容占位符标记（如 `<!--tool_call:...-->`）
 
 ### 6.3 `message.reasoning_delta`
 
@@ -1286,6 +1297,7 @@ data: <json>
 ```json
 {
   "message_id": "uuid",
+  "round": 1,
   "delta": "新增推理文本"
 }
 ```
@@ -1293,7 +1305,7 @@ data: <json>
 说明：
 
 - 虽然事件名是 `message.reasoning_delta`，字段名仍然是 `delta`
-- 表示 `reasoning_content` 的增量
+- 表示 `reasoning_content` 的增量，`round` 标明所属生成轮次
 
 ### 6.4 `message.completed`
 

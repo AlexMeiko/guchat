@@ -471,6 +471,7 @@ func (s *GenerationService) Process(
 
 		for round := 1; round <= s.maxToolRounds; round++ {
 			var calls []ToolCall
+			task.BeginRound(round)
 
 			snapshot := task.Snapshot()
 			contentStartOffset := len(snapshot.Content)
@@ -497,6 +498,20 @@ func (s *GenerationService) Process(
 				},
 			})
 			if err != nil {
+				snapshot = task.Snapshot()
+				contentEndOffset := len(snapshot.Content)
+				reasoningEndOffset := len(snapshot.ReasoningContent)
+				if contentEndOffset > contentStartOffset || reasoningEndOffset > reasoningStartOffset {
+					_ = s.generationRoundRepo.Create(terminalCtx, &entity.GenerationRound{
+						ConversationID:       conversationID,
+						AssistantMessageID:   assistantMessageID,
+						Round:                round,
+						ContentStartOffset:   contentStartOffset,
+						ContentEndOffset:     contentEndOffset,
+						ReasoningStartOffset: reasoningStartOffset,
+						ReasoningEndOffset:   reasoningEndOffset,
+					})
+				}
 				return fail(err)
 			}
 
@@ -568,8 +583,8 @@ func (s *GenerationService) Process(
 					Seq:        record.Seq,
 				})
 
-				//添加占位符，保持文本和工具调用的顺序性方便前端展示
-				task.AppendContent("\n\n<!--tool_call:" + record.ProviderCallID + "-->\n\n")
+				//添加占位符，保持文本和工具调用的顺序性方便前端展示（round=0，不污染按轮切分的正文）
+				task.AppendContentMarker("\n\n<!--tool_call:" + record.ProviderCallID + "-->\n\n")
 
 				err := s.toolCallRepo.MarkRunning(ctx, record.ID)
 				if err != nil {

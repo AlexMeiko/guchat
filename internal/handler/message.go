@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/AlexMeiko/guchat/internal/entity"
 	"github.com/AlexMeiko/guchat/internal/model"
@@ -14,30 +15,38 @@ import (
 )
 
 type MessageHandler struct {
-	messageService  *service.MessageService
-	toolCallService *service.ToolCallService
-	runtimeManager  *stream.Manager
+	messageService         *service.MessageService
+	toolCallService        *service.ToolCallService
+	generationRoundService *service.GenerationRoundService
+	runtimeManager         *stream.Manager
 }
 
 func NewMessageHandler(
 	messageService *service.MessageService,
 	toolCallService *service.ToolCallService,
+	generationRoundService *service.GenerationRoundService,
 	runtimeManager *stream.Manager,
 ) *MessageHandler {
 	return &MessageHandler{
-		messageService:  messageService,
-		toolCallService: toolCallService,
-		runtimeManager:  runtimeManager,
+		messageService:         messageService,
+		toolCallService:        toolCallService,
+		generationRoundService: generationRoundService,
+		runtimeManager:         runtimeManager,
 	}
 }
 
-func newMessageResponse(message *entity.Message, toolCalls []model.ToolCallEvent) model.MessageResponse {
+func newMessageResponse(
+	message *entity.Message,
+	toolCalls []model.ToolCallEvent,
+	rounds []model.MessageRound,
+) model.MessageResponse {
 	return model.MessageResponse{
 		ID:               message.ID,
 		ConversationID:   message.ConversationID,
 		Role:             message.Role,
 		Content:          message.Content,
 		ReasoningContent: message.ReasoningContent,
+		Rounds:           rounds,
 		ToolCalls:        toolCalls,
 		Status:           message.Status,
 		ErrorMessage:     message.ErrorMessage,
@@ -107,10 +116,21 @@ func (h *MessageHandler) ListByConversationID(c *gin.Context) {
 	}
 	toolCallsByMessageID := groupToolCallEventsByMessageID(toolCalls)
 
+	var roundsByMessageID map[string][]entity.GenerationRound
+	if h.generationRoundService != nil && len(assistantMessageIDs) > 0 {
+		roundRecords, err := h.generationRoundService.ListByAssistantMessageIDs(c.Request.Context(), assistantMessageIDs)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, model.ErrorResponse{Error: "internal server error"})
+			return
+		}
+		roundsByMessageID = groupGenerationRoundsByMessageID(roundRecords)
+	}
+
 	items := make([]model.MessageResponse, len(result.Messages))
 	for i := range result.Messages {
 		message := &result.Messages[i]
-		items[i] = newMessageResponse(message, toolCallsByMessageID[message.ID])
+		rounds := buildMessageRounds(message.Content, message.ReasoningContent, roundsByMessageID[message.ID])
+		items[i] = newMessageResponse(message, toolCallsByMessageID[message.ID], rounds)
 	}
 
 	c.JSON(http.StatusOK, model.ListMessagesResponse{
@@ -179,7 +199,7 @@ func (h *MessageHandler) Create(c *gin.Context) {
 		MessageID: message.ID,
 		Message:   message,
 	})
-	c.JSON(http.StatusCreated, newMessageResponse(message, nil))
+	c.JSON(http.StatusCreated, newMessageResponse(message, nil, nil))
 }
 
 func (h *MessageHandler) GetByIDAndConversationID(c *gin.Context) {
@@ -217,6 +237,7 @@ func (h *MessageHandler) GetByIDAndConversationID(c *gin.Context) {
 	}
 
 	var toolCalls []model.ToolCallEvent
+	var rounds []model.MessageRound
 	if message.Role == entity.MessageRoleAssistant {
 		records, err := h.toolCallService.ListByAssistantMessageID(c.Request.Context(), message.ID)
 		if err != nil {
@@ -225,9 +246,18 @@ func (h *MessageHandler) GetByIDAndConversationID(c *gin.Context) {
 		}
 
 		toolCalls = groupToolCallEventsByMessageID(records)[message.ID]
+
+		if h.generationRoundService != nil {
+			roundRecords, err := h.generationRoundService.ListByAssistantMessageID(c.Request.Context(), message.ID)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, model.ErrorResponse{Error: "internal server error"})
+				return
+			}
+			rounds = buildMessageRounds(message.Content, message.ReasoningContent, roundRecords)
+		}
 	}
 
-	c.JSON(http.StatusOK, newMessageResponse(message, toolCalls))
+	c.JSON(http.StatusOK, newMessageResponse(message, toolCalls, rounds))
 }
 
 func (h *MessageHandler) UpdateContentByIDAndConversationID(c *gin.Context) {
@@ -270,12 +300,20 @@ func (h *MessageHandler) UpdateContentByIDAndConversationID(c *gin.Context) {
 		return
 	}
 
+	if message.Role == entity.MessageRoleAssistant && h.generationRoundService != nil {
+		// 手动编辑正文后原字节偏移已失效，清理旧轮次记录避免切出错位片段
+		if err := h.generationRoundService.DeleteByAssistantMessageID(c.Request.Context(), message.ID); err != nil {
+			c.JSON(http.StatusInternalServerError, model.ErrorResponse{Error: "internal server error"})
+			return
+		}
+	}
+
 	h.runtimeManager.Publish(conversationID, stream.Event{
 		Type:      stream.EventTypeMessageUpdated,
 		MessageID: message.ID,
 		Message:   message,
 	})
-	c.JSON(http.StatusOK, newMessageResponse(message, nil))
+	c.JSON(http.StatusOK, newMessageResponse(message, nil, nil))
 }
 
 func (h *MessageHandler) DeleteByIDAndConversationID(c *gin.Context) {
@@ -342,4 +380,47 @@ func groupToolCallEventsByMessageID(toolCalls []entity.ToolCall) map[string][]mo
 	}
 
 	return result
+}
+
+func groupGenerationRoundsByMessageID(rounds []entity.GenerationRound) map[string][]entity.GenerationRound {
+	result := make(map[string][]entity.GenerationRound)
+	for _, round := range rounds {
+		result[round.AssistantMessageID] = append(result[round.AssistantMessageID], round)
+	}
+	return result
+}
+
+func safeByteSlice(s string, start, end int) (string, bool) {
+	if start < 0 || end < start || end > len(s) {
+		return "", false
+	}
+	part := s[start:end]
+	if !utf8.ValidString(part) {
+		return "", false
+	}
+	return part, true
+}
+
+func buildMessageRounds(content, reasoning string, records []entity.GenerationRound) []model.MessageRound {
+	if len(records) == 0 {
+		return nil
+	}
+
+	rounds := make([]model.MessageRound, 0, len(records))
+	for _, rec := range records {
+		roundContent, ok := safeByteSlice(content, rec.ContentStartOffset, rec.ContentEndOffset)
+		if !ok {
+			return nil
+		}
+		roundReasoning, ok := safeByteSlice(reasoning, rec.ReasoningStartOffset, rec.ReasoningEndOffset)
+		if !ok {
+			return nil
+		}
+		rounds = append(rounds, model.MessageRound{
+			Round:            rec.Round,
+			Content:          roundContent,
+			ReasoningContent: roundReasoning,
+		})
+	}
+	return rounds
 }

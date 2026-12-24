@@ -28,7 +28,9 @@ type GenerationEvent struct {
 	Status           string          `json:"status,omitempty"`
 	Content          string          `json:"content,omitempty"`
 	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	Rounds           []MessageRound  `json:"rounds,omitempty"`
 	ToolCalls        []ToolCallEvent `json:"tool_calls,omitempty"`
+	Round            int             `json:"round,omitempty"`
 	Delta            string          `json:"delta,omitempty"`
 	Error            string          `json:"error,omitempty"`
 	ContentBytes     int             `json:"content_bytes,omitempty"`

@@ -43,7 +43,7 @@ func openRegularForWriteNoFollow(path string, perm os.FileMode) (*os.File, error
 }
 
 func createExclusiveNoFollow(path string, perm os.FileMode) (*os.File, error) {
-	info, err := os.Lstat(path)
+	_, err := os.Lstat(path)
 	if err == nil {
 		return nil, os.ErrExist
 	}
